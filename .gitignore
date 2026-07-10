@@ -1,0 +1,19 @@
+# 実験データ・生成物（サイズが大きい／実機固有のため追跡しない）
+targets/train/
+results/
+model_data/
+camera_capture/
+H_citl.json
+
+# その場しのぎのテスト出力
+sim_test_*.png
+calib_capture.png
+calib_warped.png
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
