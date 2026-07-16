@@ -36,6 +36,7 @@ import argparse
 import copy
 import csv
 import json
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -54,15 +55,43 @@ from citl.propagation import ASMPropagation
 from citl.model import CalibratedPropagation
 from citl.utils import (phase_to_u8, quantize_phase_st, make_target,
                         default_roi, psnr, scale_to_target, save_gray01)
+# Step 1 の初期CGHだけは Peng et al. の理想モデルと同一の実装を使う。
+# 以降の撮像・モデル較正・評価の経路には使用しない。
+from create_cgh import (NEURAL_IMAGE_RES, NEURAL_ROI_RES, NeuralHolographyASM,
+                        central_roi, neural_holography_target,
+                        phase_to_u8_neural)
 
 TWO_PI = 2 * np.pi
 BASE = Path(__file__).resolve().parent
 
 
 # ================================================================ 共通
-def resolve_z(cfg, z_arg, sim):
+def calibration_path(work):
+    return Path(work) / "optical_calibration.json"
+
+
+def load_optical_calibration(work, required=False):
+    path = calibration_path(work)
+    if not path.exists():
+        if required:
+            raise RuntimeError(
+                f"Optical calibration not found: {path}\n"
+                "Run `run_model_pipeline.py prepare` (or `calibrate`) first.")
+        return None
+    with open(path, "r", encoding="utf-8") as f:
+        result = json.load(f)
+    if "z_cal" not in result or "H" not in result:
+        raise RuntimeError(f"Invalid optical calibration file: {path}")
+    return result
+
+
+def resolve_z(cfg, z_arg, sim, work=None):
     if z_arg is not None:
         return float(z_arg)
+    if not sim and work is not None:
+        calibration = load_optical_calibration(work)
+        if calibration is not None:
+            return float(calibration["z_cal"])
     if not sim and Path(cfg.h_json_path).exists():
         with open(cfg.h_json_path, "r", encoding="utf-8") as f:
             z = json.load(f).get("z_cal")
@@ -88,7 +117,7 @@ def eval_roi_psnr(cap_intensity, target_amp_np, roi):
     return psnr(np.clip(s * c, 0, 1), tgt)
 
 
-def make_capture_fn(cfg, sim, device):
+def make_capture_fn(cfg, sim, device, calibration=None):
     """(capture_fn, valid_mask, hw) を返す。sim=True なら VirtualCamera。"""
     h, w = cfg.optics.slm_res
     if sim:
@@ -96,7 +125,14 @@ def make_capture_fn(cfg, sim, device):
         vcam = VirtualCamera(cfg, device)
         return vcam, np.ones((h, w), np.float32), None
     from citl.hardware import Hardware
-    hw = Hardware(cfg, require_homography=True)
+    # H は条件ごとの work/optical_calibration.json を優先する。これにより
+    # 0.2 m と 1.0 m の実験が同じグローバル H_citl.json を共有しない。
+    hw = Hardware(cfg, require_homography=calibration is None)
+    if calibration is not None:
+        hw.H = np.asarray(calibration["H"], dtype=np.float64)
+        if calibration.get("exposure_us") is not None:
+            hw.camera.set_exposure(float(calibration["exposure_us"]))
+        print(f"[HW] Loaded work calibration: z={float(calibration['z_cal'])*1000:.2f} mm")
     raw = hw.camera.capture_intensity()
     mask = cv2.warpPerspective(np.ones_like(raw), hw.H, (w, h),
                                flags=cv2.INTER_NEAREST)
@@ -104,25 +140,83 @@ def make_capture_fn(cfg, sim, device):
     return hw.display_and_capture, mask, hw
 
 
+# ================================================================ Optical calibration
+def cmd_calibrate(args):
+    """Reuse run_hw_auto's z scan, 5-spot H fit and spot exposure adjustment.
+
+    The numerical CGH/model/CITL routines are not run here.  The resulting
+    calibration belongs to this work directory, rather than H_citl.json.
+    """
+    if args.sim:
+        raise RuntimeError("Hardware optical calibration cannot run with --sim.")
+    work = Path(args.work)
+    work.mkdir(parents=True, exist_ok=True)
+    output = calibration_path(work)
+    command = [sys.executable, str(BASE / "run_hw_auto.py"),
+               "--calibration-only", "--calibration-output", str(output)]
+    if args.z is not None:
+        command.extend(["--z", str(args.z)])
+    command.extend(["--z-range", str(args.z_range)])
+    print("[calibrate] running z/H/exposure auto-calibration", flush=True)
+    subprocess.run(command, cwd=str(BASE), check=True)
+    calibration = load_optical_calibration(work, required=True)
+    print(f"[calibrate] saved {output}: z={float(calibration['z_cal'])*1000:.2f} mm, "
+          f"exposure={float(calibration.get('exposure_us', 0)):.0f} us", flush=True)
+
+
+def cmd_prepare(args):
+    """Run optical calibration, then generate the Step 1 phase pool at z_cal."""
+    cmd_calibrate(args)
+    # ``--z`` is a calibration-search centre for prepare.  Step 1 must use
+    # the fitted z_cal written by cmd_calibrate, not that approximate centre.
+    phase_args = copy.copy(args)
+    phase_args.z = None
+    cmd_phases(phase_args)
+
+
+def cmd_all(args):
+    """Run calibration and all model-CITL pipeline steps in order."""
+    if args.sim:
+        raise RuntimeError(
+            "`all --sim` is not supported because automatic optical calibration "
+            "requires the real camera and SLM. Run the individual simulated steps instead.")
+    cmd_calibrate(args)
+    phase_args = copy.copy(args)
+    # As in prepare, use the measured z_cal rather than the scan-centre --z.
+    phase_args.z = None
+    phase_args.batch = args.phase_batch
+    cmd_phases(phase_args)
+    cmd_capture(args)
+    train_args = copy.copy(args)
+    train_args.batch = args.train_batch
+    cmd_train(train_args)
+    cmd_eval(args)
+
+
 # ================================================================ Step 1
-def sgd_cgh_batch(targets_amp, prop, roi, num_iters, lr, two_pi_gray):
-    """複数ターゲットを一括で SGD 最適化（GPU 並列化で高速化）。
-    targets_amp: (B, H, W)。戻り値: 各ターゲットの位相 u8 のリスト。"""
+def sgd_cgh_batch(targets_amp, prop, roi, num_iters, lr, lr_s):
+    """Peng et al. 型の理想モデルSGDを複数画像で並列に実行する。
+
+    ``create_cgh.py --preset neural-holography`` と同じ、未量子化位相・
+    学習可能な輝度スケール・ROI振幅MSEである。量子化は最終PNG保存時だけ
+    に適用する。Step 1 でのみ使用する。
+    """
     t, l, rh, rw = roi
-    phase = (TWO_PI * torch.rand_like(targets_amp)).requires_grad_(True)
-    opt = torch.optim.Adam([phase], lr=lr)
+    phase = (-0.5 + torch.rand_like(targets_amp)).requires_grad_(True)
     tg = targets_amp[:, t:t + rh, l:l + rw]
+    scale = tg.mean((1, 2), keepdim=True).detach().clone().requires_grad_(True)
+    opt = torch.optim.Adam([
+        {"params": phase},
+        {"params": scale, "lr": lr_s},
+    ], lr=lr)
     for _ in range(num_iters):
-        opt.zero_grad()
-        ph_q = quantize_phase_st(phase, two_pi_gray)
-        a = prop(torch.exp(1j * ph_q)).abs()
+        opt.zero_grad(set_to_none=True)
+        a = prop(torch.exp(1j * phase)).abs()
         r = a[:, t:t + rh, l:l + rw]
-        s = (tg * r).sum((1, 2), keepdim=True) / \
-            (r * r).sum((1, 2), keepdim=True).clamp_min(1e-12)
-        loss = torch.mean((s * r - tg) ** 2)
+        loss = torch.mean((scale * r - tg) ** 2)
         loss.backward()
         opt.step()
-    return [phase_to_u8(phase[i], two_pi_gray) for i in range(phase.shape[0])]
+    return [phase_to_u8_neural(phase[i]) for i in range(phase.shape[0])]
 
 
 def random_smooth_phase(slm_res, sigma, rng):
@@ -151,23 +245,32 @@ def cmd_phases(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     o = cfg.optics
     slm_res = o.slm_res
-    roi = default_roi(slm_res, cfg.citl.roi)
+    if tuple(slm_res) != NEURAL_IMAGE_RES:
+        raise ValueError("Step 1 Peng preset requires a 1080x1920 SLM grid.")
+    roi = central_roi(slm_res, NEURAL_ROI_RES)
     rng = np.random.default_rng(args.seed)
-    z = resolve_z(cfg, args.z, args.sim)
-
+    torch.manual_seed(args.seed)
     work = Path(args.work)
+    z = resolve_z(cfg, args.z, args.sim, work)
     (work / "phases").mkdir(parents=True, exist_ok=True)
 
     img_files = sorted(Path(args.train_dir).glob("*.png"))[:args.n_images]
     if not img_files:
         raise RuntimeError(f"no images in {args.train_dir}")
-    print(f"[phases] {len(img_files)} images, sgd_iters={args.sgd_iters}, "
+    print(f"[phases] {len(img_files)} images, Peng-ideal SGD "
+          f"(iters={args.sgd_iters}, lr={args.sgd_lr}, lr_s={args.sgd_lr_s}), "
           f"z={z*1000:.2f} mm, batch={args.batch}")
 
-    prop = ASMPropagation(slm_res, o.slm_pitch_m, o.wavelength_m, z,
-                          device=device)
+    prop = NeuralHolographyASM(slm_res, o.slm_pitch_m, o.wavelength_m, z,
+                               device=device)
     meta = {"z": z, "sgd_iters": args.sgd_iters, "n_images": len(img_files),
             "train_dir": str(args.train_dir), "seed": args.seed,
+            "phase_generator": "Peng ideal SGD / neural-holography preset",
+            "sgd_lr": args.sgd_lr, "sgd_lr_s": args.sgd_lr_s,
+            "roi": list(roi),
+            "target_preprocessing": (
+                "sRGB green -> linear intensity -> amplitude; "
+                "centre crop/pad 880x1600 then 1080x1920; no resize"),
             "patterns": {}}
 
     # val 分割: 末尾 val_frac 分の画像由来の位相を val に回す
@@ -179,11 +282,10 @@ def cmd_phases(args):
     for b0 in range(0, len(img_files), args.batch):
         batch_files = img_files[b0:b0 + args.batch]
         tas = torch.stack([
-            torch.from_numpy(make_target(f, slm_res,
-                                         cfg.citl.target_height_px)).to(device)
+            torch.from_numpy(neural_holography_target(f, channel=1)).to(device)
             for f in batch_files])
         phases = sgd_cgh_batch(tas, prop, roi, args.sgd_iters,
-                               cfg.citl.sim_lr, o.two_pi_gray)
+                               args.sgd_lr, args.sgd_lr_s)
         for f, ph in zip(batch_files, phases):
             name = f"pool_{idx:04d}.png"
             cv2.imwrite(str(work / "phases" / name), ph)
@@ -234,7 +336,8 @@ def cmd_capture(args):
     names = sorted(meta["patterns"].keys())
     (work / "caps").mkdir(exist_ok=True)
 
-    capture_fn, mask, hw = make_capture_fn(cfg, args.sim, device)
+    calibration = None if args.sim else load_optical_calibration(work, required=True)
+    capture_fn, mask, hw = make_capture_fn(cfg, args.sim, device, calibration)
     np.save(work / "mask.npy", mask)
     try:
         if hw is not None:
@@ -245,6 +348,11 @@ def cmd_capture(args):
                             cv2.IMREAD_GRAYSCALE)
             hw.auto_exposure(ph)
             exposure = hw.camera.cfg.exposure_us
+            # The first CGH is the relevant exposure reference for all
+            # training captures.  Persist it for Step 5 as well.
+            calibration["capture_exposure_us"] = float(exposure)
+            with open(calibration_path(work), "w", encoding="utf-8") as f:
+                json.dump(calibration, f, indent=2)
         else:
             exposure = None
         print(f"[capture] {len(names)} patterns, exposure={exposure}")
@@ -264,6 +372,7 @@ def cmd_capture(args):
                 print(f"[capture] {i+1}/{len(names)} ({el:.0f}s)", flush=True)
         with open(work / "capture_meta.json", "w", encoding="utf-8") as f:
             json.dump({"exposure_us": exposure, "sim": args.sim,
+                       "calibration_file": str(calibration_path(work)) if calibration else None,
                        "captured_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f)
         print(f"[capture] done ({n_skip} skipped as existing)")
     finally:
@@ -379,28 +488,40 @@ def cmd_train(args):
 
 
 # ================================================================ Step 5
-def optimize_cgh(forward_amp, target_amp, roi, num_iters, lr, two_pi_gray,
-                 init_g=None):
+def neural_gray_from_phase(phase):
+    """Continuous phase -> neural-holography SLM gray convention (0..255)."""
+    return torch.remainder(phase + np.pi, TWO_PI) / TWO_PI * 255.0
+
+
+def optimize_cgh_peng(forward_amp, target_amp, roi, num_iters, lr=8e-3,
+                      lr_s=2e-3, init_phase=None):
+    """Peng-style ideal CGH optimiser, with an interchangeable forward model.
+
+    This is deliberately shared by the naive-ASM and calibrated-model paths.
+    The only difference between them is ``forward_amp``.  It matches the
+    phase/scale/ROI objective used by ``create_cgh.py``: continuous phase
+    during optimisation and 8-bit quantisation only for the final SLM image.
+    """
     device = target_amp.device
-    if init_g is not None:
-        phase = (torch.from_numpy(init_g.astype(np.float32)).to(device)
-                 / two_pi_gray * TWO_PI).requires_grad_(True)
+    if init_phase is None:
+        phase = (-0.5 + torch.rand_like(target_amp)).requires_grad_(True)
     else:
-        phase = (TWO_PI * torch.rand_like(target_amp)).requires_grad_(True)
-    opt = torch.optim.Adam([phase], lr=lr)
+        phase = init_phase.detach().clone().requires_grad_(True)
     t, l, rh, rw = roi
     tg = target_amp[t:t + rh, l:l + rw]
+    scale = tg.mean().detach().clone().requires_grad_(True)
+    opt = torch.optim.Adam([
+        {"params": phase},
+        {"params": scale, "lr": lr_s},
+    ], lr=lr)
     for _ in range(num_iters):
-        opt.zero_grad()
-        g = torch.remainder(phase, TWO_PI) / TWO_PI * two_pi_gray
-        g = g + (g.round().clamp(0, 255) - g).detach()
-        a = forward_amp(g)
+        opt.zero_grad(set_to_none=True)
+        a = forward_amp(phase)
         r = a[t:t + rh, l:l + rw]
-        s = (tg * r).sum() / (r * r).sum().clamp_min(1e-12)
-        loss = torch.mean((s * r - tg) ** 2)
+        loss = torch.mean((scale * r - tg) ** 2)
         loss.backward()
         opt.step()
-    return phase_to_u8(phase.detach(), two_pi_gray)
+    return phase.detach(), phase_to_u8_neural(phase)
 
 
 def cmd_eval(args):
@@ -408,7 +529,6 @@ def cmd_eval(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     o = cfg.optics
     slm_res = o.slm_res
-    roi = default_roi(slm_res, cfg.citl.roi)
     work = Path(args.work)
 
     ckpt = torch.load(work / "model.pt", map_location=device,
@@ -419,10 +539,13 @@ def cmd_eval(args):
         device=device, cnn_channels=ckpt["cnn_channels"]).to(device)
     model.load_state_dict(ckpt["state_dict"])
     model.eval()
-    prop_naive = ASMPropagation(slm_res, o.slm_pitch_m, o.wavelength_m, z,
-                                device=device)
+    if tuple(slm_res) != NEURAL_IMAGE_RES:
+        raise ValueError("Peng-style Step 5 evaluation requires a 1080x1920 SLM grid.")
+    roi = central_roi(slm_res, NEURAL_ROI_RES)
+    prop_naive = NeuralHolographyASM(
+        slm_res, o.slm_pitch_m, o.wavelength_m, z, device=device)
 
-    eval_dir = work / "eval"
+    eval_dir = work / (f"eval_{args.eval_tag}" if args.eval_tag else "eval")
     eval_dir.mkdir(exist_ok=True)
     targets = sorted(Path(args.targets_dir).glob("*.png"))
     if not targets:
@@ -430,29 +553,34 @@ def cmd_eval(args):
     print(f"[eval] {len(targets)} targets from {args.targets_dir}, "
           f"z={z*1000:.2f} mm, cgh_iters={args.cgh_iters}")
 
-    capture_fn, _, hw = make_capture_fn(cfg, args.sim, device)
+    calibration = None if args.sim else load_optical_calibration(work, required=True)
+    capture_fn, _, hw = make_capture_fn(cfg, args.sim, device, calibration)
     try:
         if hw is not None:
             cm = work / "capture_meta.json"
+            exp_us = None
             if cm.exists():
                 with open(cm, "r", encoding="utf-8") as f:
                     exp_us = json.load(f).get("exposure_us")
-                if exp_us:
-                    hw.camera.set_exposure(exp_us)
-                    print(f"[eval] restored exposure {exp_us:.0f} us")
+            if exp_us:
+                hw.camera.set_exposure(exp_us)
+                print(f"[eval] restored exposure {exp_us:.0f} us")
+            elif calibration.get("capture_exposure_us") is not None:
+                exp_us = float(calibration["capture_exposure_us"])
+                hw.camera.set_exposure(exp_us)
+                print(f"[eval] restored calibrated capture exposure {exp_us:.0f} us")
 
         results = {}
         for tp in targets:
-            ta_np = make_target(tp, slm_res, cfg.citl.target_height_px)
+            # Same target definition as create_cgh.py and Step 1.
+            ta_np = neural_holography_target(tp, channel=1)
             ta = torch.from_numpy(ta_np).to(device)
-            g_naive = optimize_cgh(
-                lambda g: prop_naive(
-                    torch.exp(1j * (g / o.two_pi_gray * TWO_PI))).abs(),
-                ta, roi, args.cgh_iters, cfg.citl.sim_lr, o.two_pi_gray)
-            g_cal = optimize_cgh(
-                lambda g: model.predict_amp(g),
-                ta, roi, args.cgh_iters, cfg.citl.sim_lr, o.two_pi_gray,
-                init_g=g_naive)
+            phase_naive, g_naive = optimize_cgh_peng(
+                lambda phase: prop_naive(torch.exp(1j * phase)).abs(),
+                ta, roi, args.cgh_iters)
+            _, g_cal = optimize_cgh_peng(
+                lambda phase: model.predict_amp(neural_gray_from_phase(phase)),
+                ta, roi, args.cgh_iters, init_phase=phase_naive)
             cap_n = capture_fn(g_naive)
             cap_c = capture_fn(g_cal)
             pn = eval_roi_psnr(cap_n, ta_np, roi)
@@ -469,6 +597,7 @@ def cmd_eval(args):
 
         gains = [v["gain_db"] for v in results.values()]
         summary = {"z_m": z, "cgh_iters": args.cgh_iters, "sim": args.sim,
+                   "cgh_generator": "Peng-style ideal SGD; naive/model differ only in forward model",
                    "targets_dir": str(args.targets_dir), "results": results,
                    "mean_gain_db": float(np.mean(gains))}
         with open(eval_dir / "run_config.json", "w", encoding="utf-8") as f:
@@ -485,11 +614,64 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     sub = ap.add_subparsers(dest="cmd", required=True)
 
+    p0 = sub.add_parser("calibrate", help="z/H/initial exposure の自動校正のみ")
+    p0.add_argument("--work", required=True)
+    p0.add_argument("--z", type=float, default=None,
+                    help="既知の概略z [m]。指定時はこの近傍を走査する。")
+    p0.add_argument("--z-range", type=float, default=0.01,
+                    help="--z 指定時の走査半幅 [m]")
+    p0.add_argument("--sim", action="store_true")
+    p0.set_defaults(fn=cmd_calibrate)
+
+    pp = sub.add_parser("prepare", help="自動光学校正後に Step1 位相プールを生成")
+    pp.add_argument("--work", required=True)
+    pp.add_argument("--train-dir", default=str(BASE / "targets" / "train"))
+    pp.add_argument("--n-images", type=int, default=200)
+    pp.add_argument("--sgd-iters", type=int, default=300)
+    pp.add_argument("--sgd-lr", type=float, default=8e-3)
+    pp.add_argument("--sgd-lr-s", type=float, default=2e-3)
+    pp.add_argument("--batch", type=int, default=4)
+    pp.add_argument("--val-frac", type=float, default=0.1)
+    pp.add_argument("--z", type=float, default=None)
+    pp.add_argument("--z-range", type=float, default=0.01)
+    pp.add_argument("--seed", type=int, default=0)
+    pp.add_argument("--sim", action="store_true")
+    pp.set_defaults(fn=cmd_prepare)
+
+    pa = sub.add_parser("all", help="校正からStep 5評価までを連続実行")
+    pa.add_argument("--work", required=True)
+    pa.add_argument("--train-dir", default=str(BASE / "targets" / "train"))
+    pa.add_argument("--targets-dir", default=str(BASE / "targets" / "valid"))
+    pa.add_argument("--n-images", type=int, default=200)
+    pa.add_argument("--sgd-iters", type=int, default=300)
+    pa.add_argument("--sgd-lr", type=float, default=8e-3)
+    pa.add_argument("--sgd-lr-s", type=float, default=2e-3)
+    pa.add_argument("--phase-batch", type=int, default=4)
+    pa.add_argument("--val-frac", type=float, default=0.1)
+    pa.add_argument("--z", type=float, default=None)
+    pa.add_argument("--z-range", type=float, default=0.01)
+    pa.add_argument("--seed", type=int, default=0)
+    pa.add_argument("--overwrite", action="store_true",
+                    help="Step 2で既存の撮像ファイルも取り直す")
+    pa.add_argument("--epochs", type=int, default=30)
+    pa.add_argument("--train-batch", type=int, default=2)
+    pa.add_argument("--cnn-channels", type=int, default=16)
+    pa.add_argument("--patience", type=int, default=8)
+    pa.add_argument("--cgh-iters", type=int, default=500)
+    pa.add_argument("--eval-tag", default="",
+                    help="評価出力フォルダの接尾辞（例: pengideal）")
+    pa.add_argument("--sim", action="store_true")
+    pa.set_defaults(fn=cmd_all)
+
     p1 = sub.add_parser("phases", help="Step1: 位相プール生成")
     p1.add_argument("--work", required=True)
     p1.add_argument("--train-dir", default=str(BASE / "targets" / "train"))
     p1.add_argument("--n-images", type=int, default=200)
     p1.add_argument("--sgd-iters", type=int, default=300)
+    p1.add_argument("--sgd-lr", type=float, default=8e-3,
+                    help="Peng ideal-SGD phase learning rate")
+    p1.add_argument("--sgd-lr-s", type=float, default=2e-3,
+                    help="Peng ideal-SGD brightness-scale learning rate")
     p1.add_argument("--batch", type=int, default=4)
     p1.add_argument("--val-frac", type=float, default=0.1)
     p1.add_argument("--z", type=float, default=None)
@@ -515,6 +697,8 @@ def main():
     p5.add_argument("--work", required=True)
     p5.add_argument("--targets-dir", default=str(BASE / "targets" / "valid"))
     p5.add_argument("--cgh-iters", type=int, default=500)
+    p5.add_argument("--eval-tag", default="",
+                    help="評価出力フォルダの接尾辞（例: pengideal）")
     p5.add_argument("--sim", action="store_true")
     p5.set_defaults(fn=cmd_eval)
 

@@ -161,6 +161,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--z", type=float, default=None,
                     help="おおよその伝搬距離 [m]（既知なら指定してスキャン短縮）")
+    ap.add_argument("--z-range", type=float, default=0.01,
+                    help="--z 指定時の粗スキャン半幅 [m]（手動で光学系を動かした直後は"
+                        "広めに、例: 0.05）")
+    ap.add_argument("--tag", default="",
+                    help="結果フォルダ名・ログに付与する条件タグ（例: z1000mm_no4f）")
     ap.add_argument("--sim-iters", type=int, default=None,
                     help="未指定時は config.py の CITLConfig.sim_iters を使う")
     ap.add_argument("--sim-lr", type=float, default=None,
@@ -170,6 +175,10 @@ def main():
     ap.add_argument("--citl-lr", type=float, default=None,
                     help="未指定時は config.py の CITLConfig.citl_lr を使う")
     ap.add_argument("--target", default=None)
+    ap.add_argument("--calibration-only", action="store_true",
+                    help="z/H の自動校正だけを行い、CGH/CITL 最適化は実行しない。")
+    ap.add_argument("--calibration-output", default=None,
+                    help="校正結果JSONの保存先。省略時は従来どおり H_citl.json。")
     args = ap.parse_args()
 
     cfg = Config()
@@ -184,7 +193,8 @@ def main():
     roi = default_roi(slm_res, cfg.citl.roi)
     t, l, rh, rw = roi
 
-    out_dir = cfg.results_dir / f"hw_auto_{time.strftime('%Y%m%d_%H%M%S')}"
+    tag_suffix = f"_{args.tag}" if args.tag else ""
+    out_dir = cfg.results_dir / f"hw_auto_{time.strftime('%Y%m%d_%H%M%S')}{tag_suffix}"
     (out_dir / "captures").mkdir(parents=True, exist_ok=True)
     log = open(out_dir / "log.txt", "w", encoding="utf-8")
 
@@ -193,6 +203,10 @@ def main():
         print(msg, flush=True)
         log.write(msg + "\n")
         log.flush()
+
+    if args.tag:
+        p(f"[COND] tag = {args.tag}")
+    p(f"[COND] --z={args.z}  --z-range={args.z_range}  target={args.target}")
 
     hw = Hardware(cfg, require_homography=False)
     try:
@@ -206,7 +220,7 @@ def main():
         # 誤った z がベストと判定されてしまう。スキャン範囲内で最も z が小さい候補
         # （＝最も開口が狭く制約がきつい）を基準に固定することで全候補で
         # エイリアシングフリーかつ開口サイズが揃った公平な比較になる。
-        z_scan_min = (args.z - 0.01) if args.z is not None else 0.08
+        z_scan_min = (args.z - args.z_range) if args.z is not None else 0.08
         aperture_r = max_alias_free_aperture(o.slm_pitch_m, o.wavelength_m, z_scan_min)
         p(f"[0] fixed lens aperture radius = {aperture_r*1000:.2f} mm "
           f"(alias-free at z_min={z_scan_min*1000:.1f} mm)")
@@ -231,7 +245,8 @@ def main():
 
         # ---------------- 1. z 合焦スキャン ----------------
         if args.z is not None:
-            z_list = np.arange(args.z - 0.01, args.z + 0.0101, 0.002)
+            zr = args.z_range
+            z_list = np.arange(args.z - zr, args.z + zr + zr / 5, zr / 5)
         else:
             z_list = np.arange(0.08, 0.401, 0.01)
         p(f"[1] coarse z scan: {z_list[0]:.3f}..{z_list[-1]:.3f} m ({len(z_list)} pts)")
@@ -280,7 +295,9 @@ def main():
             ref = hw.camera.capture_intensity()
             for _ in range(12):  # 延長回数の上限
                 zs = np.arange(z_c - 4 * step, z_c + 4 * step + step / 2, step)
-                zs = zs[(zs > 0.03) & (zs < 0.60)]
+                # 物理的に妥当な範囲のみに制限する安全域（0.2m系にも1m系にも
+                # 対応できるよう広めに取る。特定距離を前提に狭くしないこと）
+                zs = zs[(zs > 0.03) & (zs < 5.0)]
                 res = scan(zs)
                 z_new, m_new, _, cap_new = max(res, key=lambda r: r[1])
                 at_edge = (abs(z_new - zs[0]) < step / 2) or (abs(z_new - zs[-1]) < step / 2)
@@ -332,11 +349,22 @@ def main():
         if H_mat is None:
             p("[ABORT] ホモグラフィ校正に失敗しました。")
             return
-        with open(cfg.h_json_path, "w", encoding="utf-8") as f:
-            json.dump({"H": H_mat.tolist(), "auto": True, "z_cal": z_cal,
-                       "created_at": time.strftime("%Y-%m-%d %H:%M:%S")}, f, indent=2)
+        h_output = (Path(args.calibration_output) if args.calibration_output
+                    else Path(cfg.h_json_path))
+        h_output.parent.mkdir(parents=True, exist_ok=True)
+        calibration = {
+            "H": H_mat.tolist(), "auto": True, "z_cal": z_cal,
+            "exposure_us": float(hw.camera.cfg.exposure_us),
+            "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "source": "run_hw_auto calibration",
+        }
+        with open(h_output, "w", encoding="utf-8") as f:
+            json.dump(calibration, f, indent=2)
         hw.H = np.array(H_mat, np.float64)
-        p(f"[2] saved homography -> {cfg.h_json_path}")
+        p(f"[2] saved calibration -> {h_output}")
+        if args.calibration_only:
+            p("[DONE] calibration-only: skipping open-loop and CITL optimisation")
+            return
 
         # ---------------- 3. open-loop ベースライン ----------------
         target_path = args.target or generate_targets()[0]

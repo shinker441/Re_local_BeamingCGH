@@ -28,16 +28,55 @@ class SLMDisplay:
     def __init__(self, cfg_slm, slm_res):
         self.cfg = cfg_slm
         self.slm_res = slm_res  # (H, W)
+        self.monitor_index = 0
+        self.monitor_geometry = None
         cv2.namedWindow(SLM_WINDOW, cv2.WINDOW_NORMAL)
-        cv2.setWindowProperty(SLM_WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+        # On Windows, moving an already-fullscreen OpenCV window is unreliable:
+        # it may remain on the primary monitor.  Create a normal window, show it
+        # once, move it to the selected display, then enter fullscreen.
+        cv2.imshow(SLM_WINDOW, np.zeros(tuple(slm_res), dtype=np.uint8))
+        cv2.waitKey(1)
         if screeninfo is not None:
             mons = screeninfo.get_monitors()
             idx = self.cfg.monitor_index if self.cfg.monitor_index < len(mons) else 0
             m = mons[idx]
+            self.monitor_index = idx
+            self.monitor_geometry = (m.x, m.y, m.width, m.height)
+            cv2.resizeWindow(SLM_WINDOW, m.width, m.height)
             cv2.moveWindow(SLM_WINDOW, m.x, m.y)
+            cv2.waitKey(1)
+            print(f"[SLM] output monitor={idx} at ({m.x},{m.y}), {m.width}x{m.height}")
             if (m.height, m.width) != tuple(slm_res):
                 print(f"[SLM] WARNING: monitor {idx} is {m.width}x{m.height}, "
                       f"expected {slm_res[1]}x{slm_res[0]}")
+        else:
+            print("[SLM] WARNING: could not enumerate displays; using the primary display")
+        cv2.setWindowProperty(SLM_WINDOW, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+        cv2.waitKey(1)
+
+        # SLM ウィンドウを常に最前面（TOPMOST）に固定する。最大化された別アプリ
+        # や2枚目モニタのタスクバーが SLM 上に重なると、フルスクリーン表示して
+        # いるつもりでも実際のパネルには CGH が届かない（2026-07-16 に実際に発生:
+        # SLM モニタ全面を覆う UWP ウィンドウのせいで位相変調が「効かない」ように
+        # 見えていた）。
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.FindWindowW(None, SLM_WINDOW)
+            if hwnd:
+                SWP_NOACTIVATE = 0x0010
+                if self.monitor_geometry is not None:
+                    x, y, w, h = self.monitor_geometry
+                else:
+                    x, y = 0, 0
+                    w, h = slm_res[1], slm_res[0]
+                ctypes.windll.user32.SetWindowPos(
+                    hwnd, -1, x, y, w, h, SWP_NOACTIVATE)  # -1 = HWND_TOPMOST
+                cv2.waitKey(1)
+            else:
+                print("[SLM] WARNING: TOPMOST 設定失敗（ウィンドウが見つからない）")
+        except Exception as e:
+            print(f"[SLM] WARNING: TOPMOST 設定失敗: {e}")
 
     def show(self, phase_u8: np.ndarray):
         """phase_u8: (H, W) uint8 のSLM位相画像を表示し、安定待ちする。"""
@@ -143,6 +182,10 @@ class BaslerCamera:
         img = self.converter.Convert(res).GetArray()  # BGR uint8
         res.Release()
         return img
+
+    def grab_frame_bgr(self) -> np.ndarray:
+        """ライブプレビュー用の低遅延な単発グラブ（平均化・捨て撮りなし）。"""
+        return self._grab_one()
 
     def capture_intensity(self) -> np.ndarray:
         """捨て撮り→平均撮像し、強度画像 (float32, 0..1) を返す。

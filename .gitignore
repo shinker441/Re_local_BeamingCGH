@@ -1,8 +1,12 @@
 # 実験データ・生成物（サイズが大きい／実機固有のため追跡しない）
 targets/train/
+targets/valid_0801/
 results/
 model_data/
 camera_capture/
+phases/
+alignment_snapshots/
+SLM_test_captures/
 H_citl.json
 
 # その場しのぎのテスト出力

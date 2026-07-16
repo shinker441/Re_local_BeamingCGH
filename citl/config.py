@@ -17,11 +17,19 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 @dataclass
 class OpticsConfig:
     wavelength_m: float = 520e-9          # レーザー波長
-    slm_pitch_m: float = 6.4e-6           # JasperDisplay SLM 画素ピッチ
-    slm_res: tuple = (1080, 1920)         # (H, W)
+    # Thorlabs EXULUS-4K1/M SLM 画素ピッチ（JasperDisplay 6.4um から変更、2026-07 換装）
+    # 出典: https://www.thorlabs.com/thorproduct.cfm?partnumber=EXULUS-4K1
+    slm_pitch_m: float = 3.74e-6
+    slm_res: tuple = (2160, 3840)         # (H, W) 4K UHD (旧: 1080, 1920)
     # SLM面 → カメラセンサ面の伝搬距離 [m]。BS経由の光路長を実測して設定すること。
+    # SLM換装によりカメラ相対位置が変わっている可能性が高いので要再較正。
     prop_dist_m: float = 0.20
-    # 位相2πに対応するグレーレベル。SLMのLUTが校正済みなら255。
+    # 位相2πに対応するグレーレベル。
+    # EXULUS-4K1 の仕様上の位相範囲は「2π at 633nm」であり、複屈折による
+    # 位相遅延は波長にほぼ反比例するため、実験波長520nmでは同じグレー値でも
+    # 633nm換算より大きい位相振幅になる（633/520 ≈ 1.22倍の2π相当が乗る）。
+    # このため 255 では 2π を超えて折り返す可能性が高く、実機でのLUT較正
+    # （またはメーカー提供の520nm用LUTファイル）で確認するまでは暫定値。
     two_pi_gray: float = 255.0
     # 照明ビームの1/e^2半径 [m]。None なら一様振幅を仮定。
     beam_waist_m: float = None
@@ -29,8 +37,13 @@ class OpticsConfig:
 
 @dataclass
 class SLMConfig:
-    monitor_index: int = 1                # SLM モニタ (screeninfo 列挙順)
-    flip_h: bool = True                   # 既存セットアップの表示反転規約に合わせる
+    # SLM モニタ (screeninfo 列挙順)。EXULUS-4K1/M 換装後は再確認が必要
+    # （新しいディスプレイとしてOSに認識される順序が変わっている可能性がある）。
+    monitor_index: int = 1
+    # flip_h/flip_v/invert は JasperDisplay 機での実測に基づく値。
+    # EXULUS-4K1/M は別ハードウェア・別ドライバのため未検証。
+    # slm_test_display.py --auto-check や目視で像の向きを確認して補正すること。
+    flip_h: bool = True
     flip_v: bool = True
     invert: bool = False                  # 255-x 反転（既存 capture_batch.py の規約は True だが
                                           # 本パイプラインは位相を直接生成するため False）
